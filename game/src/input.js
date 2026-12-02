@@ -1,106 +1,79 @@
-// Keyboard and mouse input. Held keys steer and drive; one-shot presses
-// (start, restart, pause, mute) are queued as bit flags and taken once by
-// the loop, so a press between two frames is never lost or counted twice.
-// The mouse drives too: hold the pointer down and the car steers toward it.
+// NEON VELOCITY — keyboard + mouse input.
+// Holds the live key state the world reads each frame, plus edge-triggered
+// actions (start, pause, restart, mute) that main.js consumes once. Safe to
+// load in Node: without a window it simply stays idle.
+var NV = globalThis.NV || (globalThis.NV = {});
 
-export const ACTION_CONFIRM = 1;
-export const ACTION_PAUSE = 2;
-export const ACTION_MUTE = 4;
-export const ACTION_RESTART = 8;
-
-const UP = new Set(['ArrowUp', 'KeyW']);
-const DOWN = new Set(['ArrowDown', 'KeyS']);
-const LEFT = new Set(['ArrowLeft', 'KeyA']);
-const RIGHT = new Set(['ArrowRight', 'KeyD']);
-const CONFIRM = new Set(['Space', 'Enter']);
-const PAUSE = new Set(['KeyP', 'Escape']);
-const MUTE = new Set(['KeyM']);
-const RESTART = new Set(['KeyR']);
-
-export function createInput(canvas) {
-  let up = false;
-  let down = false;
-  let left = false;
-  let right = false;
-  let actions = 0;
-  let pointerDown = false;
-  let pointerX = 0;
-
-  window.addEventListener('keydown', (event) => {
-    if (UP.has(event.code)) up = true;
-    else if (DOWN.has(event.code)) down = true;
-    else if (LEFT.has(event.code)) left = true;
-    else if (RIGHT.has(event.code)) right = true;
-    else if (CONFIRM.has(event.code)) {
-      if (!event.repeat) actions |= ACTION_CONFIRM;
-    } else if (PAUSE.has(event.code)) {
-      if (!event.repeat) actions |= ACTION_PAUSE;
-    } else if (MUTE.has(event.code)) {
-      if (!event.repeat) actions |= ACTION_MUTE;
-    } else if (RESTART.has(event.code)) {
-      if (!event.repeat) actions |= ACTION_RESTART;
-    } else return;
-    event.preventDefault();
-  });
-  window.addEventListener('keyup', (event) => {
-    if (UP.has(event.code)) up = false;
-    else if (DOWN.has(event.code)) down = false;
-    else if (LEFT.has(event.code)) left = false;
-    else if (RIGHT.has(event.code)) right = false;
-  });
-  // A key released while the tab is hidden never sends keyup: let go of
-  // everything on blur.
-  window.addEventListener('blur', () => {
-    up = false;
-    down = false;
-    left = false;
-    right = false;
-    pointerDown = false;
-  });
-
-  canvas.addEventListener('pointerdown', (event) => {
-    event.preventDefault();
-    pointerDown = true;
-    pointerX = event.clientX;
-    // A click is also a confirm (start the race, restart from the finish).
-    actions |= ACTION_CONFIRM;
-  });
-  // A long right-press while mouse-driving must not open the menu.
-  canvas.addEventListener('contextmenu', (event) => event.preventDefault());
-  canvas.addEventListener('pointermove', (event) => {
-    pointerX = event.clientX;
-  });
-  window.addEventListener('pointerup', () => {
-    pointerDown = false;
-  });
-
-  return {
-    /** -1 to 1: steering from keys, or toward the held pointer. */
-    steer() {
-      const keys = (right ? 1 : 0) - (left ? 1 : 0);
-      if (keys !== 0) return keys;
-      if (pointerDown) {
-        const half = window.innerWidth / 2;
-        return Math.max(-1, Math.min(1, (pointerX - half) / (half * 0.45)));
-      }
-      return 0;
-    },
-    /** -1 (brake/reverse), 0, or 1 (accelerate). */
-    throttle() {
-      if (up) return 1;
-      if (down) return -1;
-      if (pointerDown) return 1;
-      return 0;
-    },
-    /** The one-shot presses since the last call, as ACTION_* flags. */
-    takeActions() {
-      const taken = actions;
-      actions = 0;
-      return taken;
-    },
-    /** True while the pointer is held down (mouse driving). */
-    pointerHeld() {
-      return pointerDown;
-    },
+NV.createInput = function () {
+  var input = {
+    up: false, down: false, left: false, right: false,
+    mouse: { active: false, x: 0, y: 0 },
+    // One-shot actions, set on keydown / click, cleared by main.js after use.
+    pressedStart: false,
+    pressedPause: false,
+    pressedRestart: false,
+    pressedMute: false
   };
-}
+
+  var keyMap = {
+    ArrowUp: 'up', KeyW: 'up',
+    ArrowDown: 'down', KeyS: 'down',
+    ArrowLeft: 'left', KeyA: 'left',
+    ArrowRight: 'right', KeyD: 'right'
+  };
+
+  function onKeyDown(e) {
+    var k = e.code;
+    if (keyMap[k]) { input[keyMap[k]] = true; e.preventDefault(); return; }
+    if (k === 'Enter' || k === 'Space') { input.pressedStart = true; e.preventDefault(); }
+    else if (k === 'KeyP' || k === 'Escape') input.pressedPause = true;
+    else if (k === 'KeyR') input.pressedRestart = true;
+    else if (k === 'KeyM') input.pressedMute = true;
+  }
+  function onKeyUp(e) {
+    var k = e.code;
+    if (keyMap[k]) input[keyMap[k]] = false;
+  }
+  // A held key must never stick if the window loses focus mid-press.
+  function onBlur() {
+    input.up = input.down = input.left = input.right = false;
+    input.mouse.active = false;
+  }
+
+  input.attach = function (canvas) {
+    if (typeof window === 'undefined' || !canvas) return;
+    window.addEventListener('keydown', onKeyDown);
+    window.addEventListener('keyup', onKeyUp);
+    window.addEventListener('blur', onBlur);
+    canvas.addEventListener('mousedown', function (e) {
+      var r = canvas.getBoundingClientRect();
+      input.mouse.x = (e.clientX - r.left) * (canvas.width / r.width);
+      input.mouse.y = (e.clientY - r.top) * (canvas.height / r.height);
+      input.mouse.active = true;
+      input.pressedStart = true; // click also starts / restarts
+    });
+    window.addEventListener('mouseup', function () { input.mouse.active = false; });
+    canvas.addEventListener('mousemove', function (e) {
+      if (!input.mouse.active) return;
+      var r = canvas.getBoundingClientRect();
+      input.mouse.x = (e.clientX - r.left) * (canvas.width / r.width);
+      input.mouse.y = (e.clientY - r.top) * (canvas.height / r.height);
+    });
+    // Don't let the page scroll or lose the game on stray keys.
+    canvas.addEventListener('contextmenu', function (e) { e.preventDefault(); });
+  };
+
+  // main.js calls this after acting on the one-shot flags.
+  input.consumeActions = function () {
+    var a = {
+      start: input.pressedStart,
+      pause: input.pressedPause,
+      restart: input.pressedRestart,
+      mute: input.pressedMute
+    };
+    input.pressedStart = input.pressedPause = input.pressedRestart = input.pressedMute = false;
+    return a;
+  };
+
+  return input;
+};

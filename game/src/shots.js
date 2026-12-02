@@ -1,60 +1,67 @@
-// The screenshot scenes behind ?shot=race|title|countdown|finish. Each one
-// plays the real rules forward from a fresh world for a fixed number of
-// steps, steered by a simple autopilot (chase a point ahead on the racing
-// line, brake for the corner after it), so the frame is what a real race
-// looks like and the same seed always gives the same frame.
+// NEON VELOCITY — scripted staging for the four screenshots.
+// ?shot=title | countdown | race | finish (&seed=N) puts the game into a
+// deterministic, photogenic state using only the real world + render code,
+// then sets window.__shotReady so the screenshot tool knows the frame is done.
+var NV = globalThis.NV || (globalThis.NV = {});
 
-import { STEP } from './config.js';
-import { pointAt } from './track.js';
-import { stepWorld } from './world.js';
-import { SCREEN_COUNTDOWN, SCREEN_FINISH, SCREEN_RACE, SCREEN_TITLE } from './render.js';
+NV.stageShot = function (race, renderer, which, seed) {
+  var cfg = race.cfg;
+  var blank = { up: false, down: false, left: false, right: false, mouse: { active: false, x: 0, y: 0 } };
 
-const SAMPLE = STEP;
-/** Seconds of racing the race shot plays before the frame is taken. */
-const RACE_SECONDS = 47;
-/** Seconds the finish shot races: long enough for the field to finish. */
-const FINISH_SECONDS = 320;
-
-/** Steer + throttle for the autopilot: chase the racing line, brake late. */
-function autopilot(world, car) {
-  const look = 80 + car.speed * 0.5;
-  const target = pointAt(world.track, car.s + look);
-  const dx = target.x - car.x;
-  const dy = target.y - car.y;
-  const want = Math.atan2(dy, dx);
-  let diff = want - car.angle;
-  while (diff > Math.PI) diff -= Math.PI * 2;
-  while (diff < -Math.PI) diff += Math.PI * 2;
-  const steer = Math.max(-1, Math.min(1, diff * 2.4));
-  const ahead = pointAt(world.track, car.s + 200 + car.speed * 0.35);
-  const now = pointAt(world.track, car.s + 40);
-  let turn = ahead.angle - now.angle;
-  while (turn > Math.PI) turn -= Math.PI * 2;
-  while (turn < -Math.PI) turn += Math.PI * 2;
-  const throttle = Math.abs(turn) > 0.45 && car.speed > 330 ? 0 : 1;
-  return { throttle, steer };
-}
-
-/**
- * Set `world` to the named scene and return the screen to draw over it.
- * `onEvent` is called with the step flags the staged race produces.
- */
-export function stageShot(name, world, onEvent) {
-  if (name === 'title') {
-    return { screen: SCREEN_TITLE, countdown: 0 };
+  // A scripted driver for the player: the same autopilot the rivals use, so
+  // staged races are real simulated races, not posed pictures.
+  function autoPlayer(dt) {
+    // Temporarily pretend the player is a rival: drive with the AI routine
+    // by calling the world's own step with a synthetic input built from the
+    // centreline. The world has no public AI-for-player entry, so instead we
+    // steer toward the lookahead point directly here.
+    var p = race.player();
+    var track = race.track;
+    var look = 95 + Math.abs(p.speed) * 0.22;
+    var target = track.pointAt(p.s + look);
+    var want = Math.atan2(target.y - p.y, target.x - p.x);
+    var d = want - p.angle;
+    while (d > Math.PI) d -= Math.PI * 2;
+    while (d < -Math.PI) d += Math.PI * 2;
+    var steer = Math.max(-1, Math.min(1, d * 1.6));
+    var bend = Math.abs(track.turnAhead(p.s, 130));
+    var top = cfg.player.maxSpeed * 0.97 * (bend > 0.55 ? 0.55 : bend > 0.3 ? 0.75 : 1);
+    return {
+      up: p.speed < top, down: p.speed > top + 40,
+      left: steer < -0.08, right: steer > 0.08,
+      mouse: { active: false, x: 0, y: 0 }
+    };
   }
-  if (name === 'countdown') {
-    return { screen: SCREEN_COUNTDOWN, countdown: 2.1 };
+
+  function runSim(seconds, drivePlayer) {
+    var steps = Math.ceil(seconds * 60);
+    var dt = 1 / 60;
+    for (var i = 0; i < steps; i++) {
+      race.update(drivePlayer ? autoPlayer(dt) : blank, dt);
+      if (race.state === 'finished') break;
+    }
   }
-  // Any other name stages the race; 'finish' races until the field finishes.
-  const seconds = name === 'finish' ? FINISH_SECONDS : RACE_SECONDS;
-  for (let i = 0; i < seconds / SAMPLE; i += 1) {
-    const player = world.player;
-    const drive = player.finished ? { throttle: 0, steer: 0 } : autopilot(world, player);
-    const events = stepWorld(world, drive, SAMPLE);
-    if (onEvent) onEvent(events);
-    if (world.raceOver) break;
+
+  if (which === 'title') {
+    race.state = 'title';
+  } else if (which === 'countdown') {
+    race.startCountdown();
+    race.countdownT = 1.05; // two red lights lit, third about to light
+    race.lights = 2;
+  } else if (which === 'race') {
+    race.startCountdown();
+    race.countdownT = 3; // jump straight past the lights
+    race.beginRace();
+    runSim(26, true); // mid-race, lap 2, field spread out
+  } else if (which === 'finish') {
+    race.startCountdown();
+    race.countdownT = 3;
+    race.beginRace();
+    runSim(400, true); // whole race, everyone to the line
+    if (race.state !== 'finished') race.state = 'finished';
+  } else {
+    race.state = 'title';
   }
-  if (name === 'finish') return { screen: SCREEN_FINISH, countdown: 0 };
-  return { screen: SCREEN_RACE, countdown: 0 };
-}
+  renderer.draw(race);
+  if (typeof window !== 'undefined') window.__shotReady = true;
+};

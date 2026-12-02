@@ -1,102 +1,60 @@
-# NEON VELOCITY — Night Circuit Racing
-
 [![make.fun · best-racing-game-20261202-2000](https://make.fun/badge/best-racing-game-20261202-2000.svg)](https://make.fun/bounty/best-racing-game-20261202-2000?utm_source=github&utm_medium=readme&utm_campaign=best-racing-game-20261202-2000)
 [![rank](https://make.fun/badge/best-racing-game-20261202-2000/imnotripper/neon-velocity/rank.svg)](https://make.fun/bounty/best-racing-game-20261202-2000/leaderboard?utm_source=github&utm_medium=readme&utm_campaign=best-racing-game-20261202-2000)
 [![reward](https://make.fun/badge/best-racing-game-20261202-2000/imnotripper/neon-velocity/reward.svg)](https://make.fun/bounty/best-racing-game-20261202-2000?utm_source=github&utm_medium=readme&utm_campaign=best-racing-game-20261202-2000)
 
-A top-down arcade racing game: one neon-lit night circuit ("the Neon Loop"),
-eight cars, three laps. Brake late, drift the S-curves, beat seven rivals to
-the line.
+# NEON VELOCITY
 
-Made for the make.fun bounty **"Make the best racing game"**:
-https://make.fun/bounty/best-racing-game-20261202-2000
+A top-down arcade racing game on a neon-lit night circuit — the Neon Loop. Eight cars, three laps, one long start straight, an S-curve across the top, and glowing walls that bite when you kiss them. You start last on the grid (P8). Fight through the field and win the Loop.
+
+Built for the make.fun bounty [best-racing-game-20261202-2000](https://make.fun/bounty/best-racing-game-20261202-2000). No libraries, no build step, no network requests — plain static files under `game/`, all sound synthesized in code with the Web Audio API.
 
 ## How to play
 
-| Input | Action |
-| --- | --- |
+| Input | Does |
+|---|---|
 | ↑ / W | Accelerate |
 | ↓ / S | Brake / reverse |
 | ← → / A D | Steer |
-| Mouse (hold) | Steer toward the pointer + accelerate |
+| Hold mouse | Steer toward the pointer and accelerate |
 | Enter / Space / click | Start the race, restart after the finish |
-| P / Esc | Pause |
-| M | Mute |
+| P / Esc | Pause / resume |
 | R | Restart the race |
+| M | Mute / unmute |
 
-You start last on the grid (P8). Overtake all seven rivals over 3 laps. The
-finish line only counts a lap after you have passed every checkpoint, so
-cutting a corner cannot steal a lap. Going off the asphalt slows you down;
-kissing the neon wall scrubs speed off and throws sparks.
+A lap only counts after you pass every checkpoint around the track in order, so cutting a corner cannot steal a lap. Going off the asphalt onto the dark ground slows you down; touching the neon wall scrubs your speed and throws sparks. The rivals follow the racing line with their own pace, and a gentle rubber band keeps the field close all race — nobody runs away with it.
 
-The HUD shows your position (POS), lap (LAP x/3), race time, last and best
-lap, a live minimap of the whole circuit, and your speed in km/h. Your best
-lap is kept in the browser between visits.
+The HUD shows your position (POS n/8), lap (LAP n/3), speed in km/h, race time, last and best lap, and a live minimap with a dot for every car.
 
 ## How to run
 
-No build step, no network. Serve the `game/` folder with any static server
-and open it in desktop Chrome:
-
 ```sh
-node serve.ts
-# open http://localhost:8080
+node serve.ts        # serves game/ on http://localhost:8080
 ```
 
-or with Python:
+Then open http://localhost:8080 in a desktop browser. Or open `game/index.html` through any static file server — the game loads nothing from the network.
 
-```sh
-python3 -m http.server 8080 --directory game
-```
+## Design
 
-## Structure
+The Neon Loop is one closed circuit: a long start straight, a fast right-hander, an S-curve across the top and a tight left side back onto the straight. The track is a Catmull-Rom spline through 17 control points, sampled into a centreline that the physics, the AI and the renderer all share — what you see is exactly where the cars drive.
 
-```
-main.ts                  Entry program: copies game/ + screenshots/ to
-                         /output and writes dossier.json (buildDossier).
-serve.ts                 Tiny static server for local play-testing.
-vendor/makefun-game.ts   The kit's dossier library, unchanged.
-game/
-  index.html             The page: one canvas, one module script.
-  src/
-    config.js            Tuning numbers, palette, time/speed formatting.
-    track.js             The Neon Loop: Catmull-Rom centreline, lap
-                         distance, nearest-point + lateral offset.
-    world.js             Cars, arcade physics, AI rivals, laps,
-                         checkpoints, positions, final standings.
-    input.js             Keyboard + mouse (held keys, one-shot actions).
-    audio.js             Synthesised sound (WebAudio): engine hum,
-                         countdown beeps, lap chime, finish fanfare.
-    render.js            Canvas drawing: track, cars, HUD, minimap and
-                         the title / countdown / race / pause / finish
-                         screens.
-    shots.js             Deterministic screenshot scenes (?shot=...):
-                         the same rules, driven by an autopilot.
-    main.js              The loop: fixed-step simulation, screens,
-                         best-lap saving, screenshot mode.
-screenshots/            1-race.jpg (cover), 2-title.jpg, 3-countdown.jpg,
-                         4-finish.jpg — real renders of the game's own
-                         code, staged by game/src/shots.js.
-```
+A lap is 16 checkpoints, passed in order; the lap only counts once all 16 are cleared, so there is no shortcut through the infield. The seven rivals chase a lookahead point on the racing line in their own lane, brake for bends, and rubber-band gently against your progress so the field stays within a few seconds of each other from lights to flag.
 
-## Sound
+## Files
 
-All sound is synthesised with WebAudio at run time — there are no audio
-files. The engine hum follows your speed; the countdown beeps, a lap earns
-a chime, the finish plays a fanfare. Audio starts on your first key press
-or click (browsers require a gesture). M mutes.
+- `game/index.html` — page + canvas, loads the scripts
+- `game/src/config.js` — all tuning numbers (track, physics, colours)
+- `game/src/track.js` — track geometry: spline, centreline, checkpoints
+- `game/src/world.js` — race state: cars, laps, timing, collisions, AI
+- `game/src/input.js` — keyboard + mouse
+- `game/src/audio.js` — synthesized sound (engine, beeps, scrapes)
+- `game/src/render.js` — all drawing: track, cars, HUD, minimap, screens
+- `game/src/shots.js` — scripted staging for the four screenshots
+- `game/src/random.js` — tiny seeded random helper
+- `game/src/main.js` — game loop and screen wiring
+- `main.ts` — hands the game in: copies `game/` + `screenshots/` to the output directory and writes `dossier.json`
+- `serve.ts` — tiny static server for local testing
+- `shots.json` — the four screenshots and their staging URLs
 
-## Verification (rebuilt 2026-12-03, in-session)
+## License
 
-- Headless sim (Node, real `world.js`): full 3-lap race, no NaN; player
-  finished P5 of 8 in 0:50.517, best lap 0:16.267; field within ~1 s.
-- Browser play-test (headless Chromium): Enter → countdown → drive →
-  pause → resume → restart, zero page errors, zero console errors.
-- Screenshots: 4 fresh 1280×720 JPEGs from this build, each ≤ 81 KB.
-- `MAKEFUN_OUTPUT_DIR=out node main.ts` runs clean; dossier.json verifies
-  (re-running `buildDossier` gives byte-identical output).
-
-## Originality
-
-The track shape, car designs, names, colours, sounds and code are original,
-written for this entry. No assets are copied from any existing game.
+MIT — see [LICENSE](LICENSE).

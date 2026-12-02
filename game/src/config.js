@@ -1,70 +1,103 @@
-// NEON VELOCITY — every tuning number and colour lives here.
-// The world is a fixed 3000x1875 logical area; the renderer scales the
-// camera view to fit the window, so no rule below depends on screen size.
+// NEON VELOCITY — all tuning numbers in one place.
+// The track, the cars, the physics and the colours live here so a balance
+// change never means hunting through the simulation or the renderer.
+var NV = globalThis.NV || (globalThis.NV = {});
 
-export const VIEW = { width: 1280, height: 720 };
-export const WORLD = { width: 3000, height: 1875 };
+NV.CONFIG = {
+  // Logical playfield. The canvas is exactly this size; CSS scales it.
+  viewW: 1280,
+  viewH: 720,
+  hudH: 56,
 
-/** Fixed simulation step, in seconds: 60 updates per second. */
-export const STEP = 1 / 60;
+  // The Neon Loop: a rounded loop with an S-curve across the top and a long
+  // start straight along the bottom. Points are in playfield coordinates and
+  // are joined by a closed Catmull-Rom spline in track.js. The list runs
+  // clockwise starting on the start straight.
+  trackPoints: [
+    [180, 600], [440, 602], [700, 600], [960, 598], [1110, 556],
+    [1162, 458], [1124, 352], [1032, 288], [922, 248], [806, 296],
+    [694, 252], [562, 208], [424, 218], [306, 258], [214, 338],
+    [152, 448], [142, 540]
+  ],
+  trackHalfWidth: 54,
+  // How many checkpoints a lap is split into. A lap only counts after every
+  // one is passed in order, so cutting the infield cannot steal a lap.
+  checkpointCount: 16,
 
-/** Laps that make up one race around the Neon Loop. */
-export const LAPS = 3;
+  laps: 3,
+  carCount: 8,
 
-/** Cars on the grid: the player plus this many AI rivals. */
-export const RIVALS = 7;
+  // Player physics, in pixels and seconds.
+  player: {
+    accel: 400,
+    brake: 640,
+    reverseAccel: 260,
+    maxSpeed: 430,
+    maxReverse: 130,
+    // Steering: radians per second at full lock and low speed.
+    steerRate: 3.1,
+    // Extra speed loss while off the asphalt.
+    offTrackDrag: 1.15,
+    offTrackMax: 0.55,
+    // Speed kept after kissing the neon wall.
+    wallKeep: 0.62,
+    grip: 2.6
+  },
 
-/** Track half-width in world units (the asphalt is twice this wide). */
-export const TRACK_HALF = 64;
+  // Rival autopilot. Each rival gets a skill factor in [skillMin, skillMax]
+  // that scales its top speed and acceleration, plus a fixed lane offset so
+  // the pack spreads across the road instead of single-filing.
+  ai: {
+    skillMin: 0.925,
+    skillMax: 0.985,
+    lookaheadBase: 95,
+    lookaheadSpeed: 0.22,
+    laneMin: -22,
+    laneMax: 22,
+    // Rubber band: a rival this far ahead of the player (px of track
+    // progress) eases off, this far behind catches up. Keeps the field close.
+    bandGap: 520,
+    bandAhead: 0.93,
+    bandBehind: 1.07,
+    // Extra pace once the player has finished, so the field wraps up fast.
+    closingBoost: 1.08
+  },
 
-/** Player car tuning (world units per second). */
-export const CAR = {
-  length: 46,
-  width: 24,
-  accel: 430,
-  brake: 760,
-  reverseMax: 170,
-  topSpeed: 640,
-  drag: 0.28,
-  offTrackDrag: 1.15,
-  offTrackAccel: 0.45,
-  steerRate: 2.35,
+  // Car-vs-car shove.
+  collisionRadius: 13,
+  collisionPush: 0.55,
+
+  // Countdown: seconds per light, three lights then GO.
+  countdownStep: 1.0,
+
+  // Speed shown in the HUD: px/s * this = km/h.
+  kmhFactor: 0.55,
+
+  // The eight starters. The player is last on the grid (index 7).
+  cars: [
+    { name: 'VEX',   color: '#ff2d78', dark: '#8f103f' },
+    { name: 'NOVA',  color: '#ffd23d', dark: '#8a6d00' },
+    { name: 'ORBIT', color: '#3dff7a', dark: '#0a7a33' },
+    { name: 'PIXEL', color: '#ff7a1a', dark: '#8a3d00' },
+    { name: 'COMET', color: '#b26bff', dark: '#4d1a8a' },
+    { name: 'JINX',  color: '#ff5c5c', dark: '#8a1a1a' },
+    { name: 'BLAZE', color: '#5ce1ff', dark: '#0a5a75' },
+    { name: 'YOU',   color: '#22d3ee', dark: '#0a6a7d' }
+  ],
+
+  palette: {
+    bg: '#05060f',
+    ground: '#0a0d1d',
+    asphalt: '#171a2e',
+    asphaltEdge: '#232744',
+    wallOuter: '#ff2d78',
+    wallInner: '#22d3ee',
+    startLine: '#f5f7ff',
+    hudBg: 'rgba(5, 8, 20, 0.88)',
+    hudLine: 'rgba(120, 220, 255, 0.25)',
+    text: '#eaf6ff',
+    dim: '#8fa3c8',
+    accent: '#22d3ee',
+    gold: '#ffd23d'
+  }
 };
-
-/** Lap time as 1:23.456. */
-export function formatTime(seconds) {
-  if (!Number.isFinite(seconds)) return '--:--.---';
-  const m = Math.floor(seconds / 60);
-  const s = seconds - m * 60;
-  return `${m}:${s.toFixed(3).padStart(6, '0')}`;
-}
-
-/** Speed for the HUD, in km/h: top speed reads just under 200. */
-export function speedKmh(speed) {
-  return Math.round(Math.abs(speed) * 0.31);
-}
-
-export const PALETTE = {
-  backdrop: '#070312',
-  grid: '#141233',
-  asphalt: '#1a1633',
-  asphaltEdge: '#241d4d',
-  neonCyan: '#22f6ff',
-  neonPink: '#ff2d95',
-  neonYellow: '#ffe14d',
-  neonGreen: '#3dff9e',
-  neonOrange: '#ff7a1a',
-  white: '#f4f6ff',
-  text: '#eef2ff',
-  muted: '#8f96c9',
-  panel: 'rgba(10, 8, 32, 0.78)',
-  panelEdge: '#2de2ff',
-  player: '#ff2d55',
-  headlight: '#fff3b0',
-};
-
-export const FONT = '"Segoe UI", system-ui, -apple-system, sans-serif';
-export const FONT_MONO = '"Cascadia Mono", "SF Mono", Consolas, monospace';
-
-/** Best lap kept between visits (this browser only). */
-export const BEST_KEY = 'neon-velocity.best-lap';

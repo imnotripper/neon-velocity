@@ -1,298 +1,328 @@
-// The race itself: cars, physics, laps, positions. The player drives with
-// arcade physics (accelerate, brake, steer, drift); seven AI rivals follow
-// the centreline with their own skill and racing line, so the field stays
-// close for a whole race. Lap counting needs every checkpoint in order, so
-// cutting a corner cannot steal a lap.
+// NEON VELOCITY — race state.
+// Owns the cars, the laps, the timing and every rule that moves a car:
+// player physics, the rival autopilot, car-vs-car shoves, off-track drag and
+// the neon-wall scrub. Pure simulation: no DOM, no canvas, no audio here, so
+// the same code runs headless in Node for the verification race.
+var NV = globalThis.NV || (globalThis.NV = {});
 
-import { CAR, LAPS, RIVALS, STEP, TRACK_HALF } from './config.js';
-import { buildTrack, nearestOnTrack, pointAt, wrapS } from './track.js';
-import { createRandom } from './random.js';
+NV.createRace = function (cfg, seed) {
+  var rng = NV.makeRng(seed || 1);
+  var track = NV.buildTrack(cfg);
+  var L = track.length;
 
-export const EVENT_LAP = 1;
-export const EVENT_FINISH = 2;
-export const EVENT_SCRAPE = 4;
+  // Grid: two columns, rows 34 px apart behind the start line. The player
+  // (index 7) starts last, back row, right column.
+  var cars = [];
+  for (var i = 0; i < cfg.carCount; i++) {
+    var row = Math.floor(i / 2);
+    var col = i % 2 === 0 ? -1 : 1;
+    var sPos = L - 46 - row * 34;
+    var at = track.pointAt(sPos);
+    var tan = track.tangentAt(sPos);
+    // Lateral offset from the centreline: left/right of travel direction.
+    var nx = -tan.y, ny = tan.x;
+    var lane = col * 24;
+    // Every car faces the start-line direction, so the grid lines up neatly
+    // even where the road curves behind the line.
+    var gridAngle = track.tangentAt(0).angle;
+    var skill = i === 7 ? 1 : rng.range(cfg.ai.skillMin, cfg.ai.skillMax);
+    cars.push({
+      index: i,
+      name: cfg.cars[i].name,
+      color: cfg.cars[i].color,
+      dark: cfg.cars[i].dark,
+      isPlayer: i === 7,
+      x: at.x + nx * lane,
+      y: at.y + ny * lane,
+      angle: gridAngle,
+      speed: 0,
+      steer: 0,
+      s: sPos,
+      prevS: sPos,
+      prog: 0,          // total track progress (px), never wraps
+      lap: 1,
+      nextCheckpoint: 1, // checkpoints[0] sits at the start line, already passed
+      lapStartTime: 0,
+      lapTimes: [],
+      bestLap: null,
+      finished: false,
+      finishTime: null,
+      skill: skill,
+      laneOffset: rng.range(cfg.ai.laneMin, cfg.ai.laneMax),
+      offTrack: false,
+      scraping: false,
+      sparks: 0,
+      throttle: 0,
+      brake: 0
+    });
+  }
 
-const RIVAL_COLORS = ['#22f6ff', '#ffe14d', '#3dff9e', '#c77dff', '#ff7a1a', '#f4f6ff', '#ff9ecf'];
-const RIVAL_NAMES = ['VEX', 'NOVA', 'ORBIT', 'PULSE', 'COMET', 'ION', 'FLARE'];
-
-/** Checkpoint fractions of a lap, in order; all must be passed to count it. */
-const CHECKPOINTS = [0.25, 0.5, 0.75];
-
-/** Make one car on the grid. `lane` is its lateral offset from the line. */
-function makeCar(track, name, color, isPlayer, s, lane, skill) {
-  const at = pointAt(track, s);
-  const nx = -Math.sin(at.angle);
-  const ny = Math.cos(at.angle);
-  return {
-    name,
-    color,
-    isPlayer,
-    skill,
-    x: at.x + nx * lane,
-    y: at.y + ny * lane,
-    angle: at.angle,
-    speed: 0,
-    steer: 0,
-    s: wrapS(track, s),
-    lap: 1,
-    progress: wrapS(track, s),
-    // Race progress starts behind the line: the grid rows sit at s = -70,
-    // -140, ... so the position at the start reflects the grid order (the
-    // player starts P8) instead of a tie at zero.
-    totalProgress: s,
-    checkpoints: 0,
-    lapStart: 0,
-    lapTimes: [],
-    bestLap: Infinity,
-    finished: false,
-    finishTime: Infinity,
-    trackIndex: Math.round((wrapS(track, s) / track.length) * track.points.length) % track.points.length,
-    offTrack: false,
-    scrape: 0,
-    drift: 0,
-    aiTargetSpeed: 0,
-    aiLane: lane,
-    aiWobble: 0,
+  var race = {
+    cfg: cfg,
+    track: track,
+    cars: cars,
+    seed: seed || 1,
+    state: 'title',        // title | countdown | racing | paused | finished
+    countdownT: 0,         // seconds into the countdown
+    lights: 0,             // red lights lit, 0..3
+    raceTime: 0,
+    sparks: [],            // {x,y,vx,vy,life,color}
+    finishOrder: [],       // car indices in finish order
+    playerFinished: false,
+    allFinished: false,
+    message: ''
   };
-}
 
-export function createWorld(seed = 1) {
-  const random = createRandom(seed);
-  const track = buildTrack();
-  const cars = [];
-  // Grid: two columns behind the start line, player last (P8) so the race
-  // is a fight forward — overtaking is the fun.
-  for (let i = 0; i <= RIVALS; i += 1) {
-    const row = Math.floor(i / 2);
-    const lane = (i % 2 === 0 ? -1 : 1) * 30;
-    // The player sits a nose behind its row-mate, so it starts P8 — last.
-    const s = -70 - row * 70 - (i === RIVALS ? 6 : 0);
-    if (i === RIVALS) {
-      cars.push(makeCar(track, 'YOU', '#ff2d55', true, s, lane, 1));
-    } else {
-      const skill = 0.84 + random() * 0.2;
-      cars.push(makeCar(track, RIVAL_NAMES[i], RIVAL_COLORS[i], false, s, lane, skill));
+  function angleDiff(a, b) {
+    var d = b - a;
+    while (d > Math.PI) d -= Math.PI * 2;
+    while (d < -Math.PI) d += Math.PI * 2;
+    return d;
+  }
+
+  // --- driving -----------------------------------------------------------
+  // Shared steering/throttle application for one car over dt seconds.
+  // throttle: 0..1, brake: 0..1, steer: -1..1 (positive = left).
+  function drive(car, throttle, brake, steer, dt) {
+    var p = cfg.player;
+    var top = p.maxSpeed * (car.isPlayer ? 1 : car.skill);
+    if (car.offTrack) top *= p.offTrackMax;
+    if (throttle > 0) car.speed += p.accel * throttle * (car.isPlayer ? 1 : car.skill) * dt;
+    if (brake > 0) {
+      if (car.speed > 5) car.speed -= p.brake * brake * dt;
+      else car.speed -= p.reverseAccel * brake * dt; // reverse out of trouble
+    }
+    // Drag + rolling resistance.
+    var drag = 0.22 + (car.offTrack ? p.offTrackDrag : 0);
+    car.speed -= car.speed * drag * dt;
+    if (car.speed > top) car.speed = top;
+    if (car.speed < -p.maxReverse) car.speed = -p.maxReverse;
+    if (Math.abs(car.speed) < 0.6 && throttle === 0 && brake === 0) car.speed = 0;
+
+    var speedF = Math.min(1, Math.abs(car.speed) / 150);
+    var turn = steer * p.steerRate * speedF * (1 - 0.35 * Math.min(1, Math.abs(car.speed) / p.maxSpeed));
+    car.angle += turn * dt * (car.speed < 0 ? -1 : 1);
+    car.x += Math.cos(car.angle) * car.speed * dt;
+    car.y += Math.sin(car.angle) * car.speed * dt;
+  }
+
+  // Rival autopilot: chase a point ahead on the centreline, in its own lane,
+  // ease off for sharp bends, rubber-band against the player's progress.
+  function driveAI(car, dt) {
+    var p = cfg.player, ai = cfg.ai;
+    var look = ai.lookaheadBase + Math.abs(car.speed) * ai.lookaheadSpeed;
+    var target = track.pointAt(car.s + look);
+    var tan = track.tangentAt(car.s + look);
+    // Chase a point ahead on the centreline, shifted into the car's own lane.
+    var tx = target.x + (-tan.y) * car.laneOffset;
+    var ty = target.y + (tan.x) * car.laneOffset;
+    var want = Math.atan2(ty - car.y, tx - car.x);
+    var steer = Math.max(-1, Math.min(1, angleDiff(car.angle, want) * 1.25));
+
+    // Brake for the bend ahead: the sharper the turn, the slower.
+    var bend = Math.abs(track.turnAhead(car.s, 130));
+    var cornerTop = p.maxSpeed * car.skill * (bend > 0.55 ? 0.52 : bend > 0.3 ? 0.72 : 1);
+    var throttle = car.speed < cornerTop ? 1 : 0;
+    var brake = car.speed > cornerTop + 40 ? 0.8 : 0;
+
+    // Rubber band vs the player: ease off far ahead, catch up from behind.
+    var player = cars[7];
+    var gap = car.prog - player.prog;
+    var pace = 1;
+    if (!player.finished) {
+      if (gap > ai.bandGap) pace = ai.bandAhead;
+      else if (gap < -ai.bandGap) pace = ai.bandBehind;
+    }
+    if (race.playerFinished) pace *= ai.closingBoost;
+    car._pace = pace;
+    if (car.speed > p.maxSpeed * car.skill * pace) throttle = 0;
+    drive(car, throttle, brake, steer, dt);
+  }
+
+  // --- track contact -----------------------------------------------------
+  function contact(car, dt) {
+    var near = track.nearest(car.x, car.y);
+    car.s = near.s;
+    car.offTrack = near.dist > track.halfWidth - 4;
+    var wasScraping = car.scraping;
+    car.scraping = false;
+    if (near.dist > track.halfWidth - 9) {
+      // Touching the neon wall: push the car back onto the road and scrub
+      // speed in proportion to how hard it hit — a light graze while
+      // running parallel to the wall costs almost nothing, ploughing into
+      // it costs a lot. The heading is only ever nudged toward the road,
+      // never flipped, so a scrape cannot turn a car around.
+      var over = near.dist - (track.halfWidth - 9);
+      var tan = track.tangentAt(near.s);
+      var nx = -tan.y, ny = tan.x;
+      var side = near.side >= 0 ? 1 : -1;
+      car.x -= nx * side * over;
+      car.y -= ny * side * over;
+      var vx = Math.cos(car.angle) * car.speed, vy = Math.sin(car.angle) * car.speed;
+      var outward = (vx * nx + vy * ny) * side; // > 0: heading into the wall
+      var roadAngle = tan.angle + (car.speed < 0 ? Math.PI : 0);
+      car.angle += angleDiff(car.angle, roadAngle) * (outward > 0 ? 0.3 : 0.08);
+      if (!wasScraping && outward > 20) car.speed *= 1 - 0.55 * Math.min(1, outward / 250);
+      else if (outward > 0) car.speed *= 1 - 1.4 * dt; // grinding the wall bleeds speed fast
+      car.scraping = outward > 25;
+      // Sparks only when the car is actually biting into the wall, not when
+      // it is merely grazing along parallel to it.
+      if (outward > 25 && (car.isPlayer || Math.abs(car.speed) > 120)) {        for (var k = 0; k < 2; k++) {
+          race.sparks.push({
+            x: car.x, y: car.y,
+            vx: (rng.next() - 0.5) * 260, vy: (rng.next() - 0.5) * 260,
+            life: 0.35 + rng.next() * 0.25, color: rng.pick(['#ffd23d', '#ff7a1a', '#ffffff'])
+          });
+        }
+      }
     }
   }
-  // Player is last on the grid: reorder so the player is cars[0] for the
-  // renderer and input, rivals after.
-  cars.sort((a, b) => (a.isPlayer ? -1 : b.isPlayer ? 1 : 0));
-  return {
-    track,
-    cars,
-    time: 0,
-    player: cars[0],
-    raceOver: false,
-    winner: null,
+
+  function collideCars() {
+    var r = cfg.collisionRadius;
+    for (var i = 0; i < cars.length; i++) {
+      for (var j = i + 1; j < cars.length; j++) {
+        var a = cars[i], b = cars[j];
+        var dx = b.x - a.x, dy = b.y - a.y;
+        var d = Math.hypot(dx, dy);
+        if (d > 0.01 && d < r * 2) {
+          var push = (r * 2 - d) / 2 * cfg.collisionPush;
+          var ux = dx / d, uy = dy / d;
+          a.x -= ux * push; a.y -= uy * push;
+          b.x += ux * push; b.y += uy * push;
+          // Trade a little speed along the shove direction.
+          var avg = (a.speed + b.speed) / 2;
+          a.speed = a.speed * 0.92 + avg * 0.08;
+          b.speed = b.speed * 0.92 + avg * 0.08;
+        }
+      }
+    }
+  }
+
+  // --- laps & timing -----------------------------------------------------
+  function lapLogic(car, dt) {
+    // Progress along the track, wrapped delta so infield jumps cannot count.
+    var ds = car.s - car.prevS;
+    if (ds > L / 2) ds -= L;
+    if (ds < -L / 2) ds += L;
+    // A single frame cannot legitimately move further than the car actually
+    // drove, so progress can never outrun speed — cutting a corner gains
+    // nothing, because prog only advances as fast as the car travels.
+    var maxStep = Math.abs(car.speed) * dt + 10;
+    if (Math.abs(ds) > maxStep) ds = Math.sign(ds) * maxStep;
+    car.prevS = car.s;
+    car.prog += ds;
+
+    if (car.finished) return;
+    // Checkpoints: each counts only when the car is actually near the road
+    // at that gate (nearest-sample distance close to the centreline).
+    var cp = track.checkpoints[car.nextCheckpoint];
+    var gateS = (car.lap - 1) * L + cp;
+    var near = track.nearest(car.x, car.y);
+    if (car.prog >= gateS - 12 && near.dist <= track.halfWidth + 18) {
+      car.nextCheckpoint++;
+      if (car.nextCheckpoint >= track.checkpoints.length) car.nextCheckpoint = 0;
+    }
+    // Lap completes on crossing the start line with every gate passed.
+    var lapEnd = car.lap * L;
+    if (car.prog >= lapEnd - 6 && car.nextCheckpoint === 0) {
+      var lapTime = race.raceTime - car.lapStartTime;
+      car.lapTimes.push(lapTime);
+      if (car.bestLap === null || lapTime < car.bestLap) car.bestLap = lapTime;
+      car.lap++;
+      car.lapStartTime = race.raceTime;
+      car.nextCheckpoint = 1;
+      if (car.lap > cfg.laps) {
+        car.finished = true;
+        car.finishTime = race.raceTime;
+        race.finishOrder.push(car.index);
+        if (car.isPlayer) race.playerFinished = true;
+      }
+    }
+  }
+
+  function positions() {
+    var order = cars.slice().sort(function (a, b) {
+      if (a.finished && b.finished) return a.finishTime - b.finishTime;
+      if (a.finished) return -1;
+      if (b.finished) return 1;
+      return b.prog - a.prog;
+    });
+    var pos = {};
+    for (var i = 0; i < order.length; i++) pos[order[i].index] = i + 1;
+    return { order: order, pos: pos };
+  }
+
+  // --- public API --------------------------------------------------------
+  race.startCountdown = function () {
+    race.state = 'countdown';
+    race.countdownT = 0;
+    race.lights = 0;
+    race.raceTime = 0;
   };
-}
-
-/** Reset the world to the grid (same seed gives the same grid). */
-export function resetWorld(world, seed = 1) {
-  const fresh = createWorld(seed);
-  world.track = fresh.track;
-  world.cars = fresh.cars;
-  world.time = 0;
-  world.player = fresh.cars[0];
-  world.raceOver = false;
-  world.winner = null;
-}
-
-/** Steer + throttle for an AI car: chase a point ahead on its racing line. */
-function aiDrive(world, car, dt) {
-  const lookAhead = 90 + car.speed * 0.35;
-  const target = pointAt(world.track, car.s + lookAhead);
-  // Wobble the racing line a little so rivals do not drive in lockstep.
-  car.aiWobble += dt * 0.7;
-  const lane = car.aiLane + Math.sin(car.aiWobble + car.skill * 9) * 14;
-  const nx = -Math.sin(target.angle);
-  const ny = Math.cos(target.angle);
-  const tx = target.x + nx * lane;
-  const ty = target.y + ny * lane;
-  const dx = tx - car.x;
-  const dy = ty - car.y;
-  const wantAngle = Math.atan2(dy, dx);
-  let diff = wantAngle - car.angle;
-  while (diff > Math.PI) diff -= Math.PI * 2;
-  while (diff < -Math.PI) diff += Math.PI * 2;
-  car.steer = Math.max(-1, Math.min(1, diff * 2.2));
-  // Brake for the corner ahead: the tighter the turn, the slower.
-  const ahead = pointAt(world.track, car.s + 170 + car.speed * 0.3);
-  const now = pointAt(world.track, car.s + 40);
-  let turn = ahead.angle - now.angle;
-  while (turn > Math.PI) turn -= Math.PI * 2;
-  while (turn < -Math.PI) turn += Math.PI * 2;
-  const corner = Math.abs(turn);
-  const targetSpeed = CAR.topSpeed * car.skill * (corner > 0.35 ? 0.52 : corner > 0.15 ? 0.74 : 0.94);
-  // Rubber band, gently: a rival far ahead of the player eases off, one far
-  // behind pushes harder — the sign matters: gap is positive when the
-  // player is ahead of this car, so a positive gap must RAISE its target.
-  const gap = world.player.totalProgress - car.totalProgress;
-  const band = Math.max(-80, Math.min(80, gap * 0.04));
-  car.aiTargetSpeed = Math.max(120, targetSpeed + band);
-  return car.speed < car.aiTargetSpeed ? 1 : 0;
-}
-
-/**
- * Move one car one fixed step. `throttle` is -1 (brake/reverse), 0, or 1;
- * `steer` is -1 (left), 0, or 1. Returns event flags for this car.
- */
-function stepCar(world, car, throttle, steer, dt) {
-  let events = 0;
-  const near = nearestOnTrack(world.track, car.x, car.y, car.trackIndex);
-  car.trackIndex = near.index;
-  car.offTrack = !near.onTrack;
-  const accelScale = car.offTrack ? CAR.offTrackAccel : 1;
-  if (throttle > 0) car.speed += CAR.accel * accelScale * dt;
-  else if (throttle < 0) {
-    car.speed += (car.speed > 20 ? -CAR.brake : -CAR.accel * 0.6) * dt;
-    if (car.speed < -CAR.reverseMax) car.speed = -CAR.reverseMax;
-  }
-  // Drag: stronger off the asphalt, and a cap at the top speed.
-  const drag = car.offTrack ? CAR.offTrackDrag : CAR.drag;
-  car.speed -= car.speed * drag * dt * 0.9;
-  if (car.speed > CAR.topSpeed) car.speed = CAR.topSpeed;
-  if (Math.abs(car.speed) < 4 && throttle === 0) car.speed = 0;
-
-  // Steering bites only while moving, and less at full speed; hard steering
-  // at speed is a drift (the car slides sideways and leaves marks).
-  const speedFactor = Math.min(1, Math.abs(car.speed) / 240);
-  const steerAuthority = (1 - (Math.abs(car.speed) / CAR.topSpeed) * 0.45) * speedFactor;
-  const turning = steer * CAR.steerRate * steerAuthority;
-  car.angle += turning * dt * (car.speed < 0 ? -1 : 1);
-  car.drift = Math.abs(steer) > 0.7 && Math.abs(car.speed) > 380 ? 1 : Math.max(0, car.drift - dt * 3);
-
-  const nx = Math.cos(car.angle);
-  const ny = Math.sin(car.angle);
-  car.x += nx * car.speed * dt;
-  car.y += ny * car.speed * dt;
-
-  // Track edge: the wall pushes the car back in and scrubs speed off.
-  const after = nearestOnTrack(world.track, car.x, car.y, car.trackIndex);
-  car.trackIndex = after.index;
-  if (Math.abs(after.lateral) > TRACK_HALF - 10) {
-    const over = Math.abs(after.lateral) - (TRACK_HALF - 10);
-    const edgeAngle = pointAt(world.track, after.s).angle;
-    const push = after.lateral > 0 ? -1 : 1;
-    const px = -Math.sin(edgeAngle);
-    const py = Math.cos(edgeAngle);
-    car.x += px * push * over;
-    car.y += py * push * over;
-    if (car.speed > 260) {
-      car.speed *= 0.985;
-      car.scrape = 1;
-      events |= EVENT_SCRAPE;
-    } else {
-      car.speed *= 0.995;
+  race.beginRace = function () {
+    race.state = 'racing';
+    for (var i = 0; i < cars.length; i++) {
+      cars[i].lapStartTime = 0;
+      cars[i].prevS = cars[i].s;
     }
-  }
-  car.scrape = Math.max(0, car.scrape - dt * 4);
+  };
+  race.pause = function () { if (race.state === 'racing') race.state = 'paused'; };
+  race.resume = function () { if (race.state === 'paused') race.state = 'racing'; };
+  race.player = function () { return cars[7]; };
+  race.positions = positions;
 
-  // Lap + checkpoint bookkeeping from the centreline distance.
-  const prevS = car.s;
-  car.s = after.s;
-  let ds = car.s - prevS;
-  if (ds < -world.track.length / 2) ds += world.track.length;
-  if (ds > world.track.length / 2) ds -= world.track.length;
-  car.progress = car.s;
-  car.totalProgress += ds;
-  const frac = car.s / world.track.length;
-  if (car.checkpoints < CHECKPOINTS.length && frac >= CHECKPOINTS[car.checkpoints] && frac < CHECKPOINTS[car.checkpoints] + 0.2) {
-    car.checkpoints += 1;
-  }
-  if (car.checkpoints === CHECKPOINTS.length && prevS > world.track.length * 0.85 && car.s < world.track.length * 0.15) {
-    const lapTime = world.time - car.lapStart;
-    car.lapTimes.push(lapTime);
-    if (lapTime < car.bestLap) car.bestLap = lapTime;
-    car.lap += 1;
-    car.checkpoints = 0;
-    car.lapStart = world.time;
-    events |= EVENT_LAP;
-    if (car.lap > LAPS) {
-      car.finished = true;
-      car.finishTime = world.time;
-      events |= EVENT_FINISH;
+  // One simulation step. `input` is {up, down, left, right, mouse} for the
+  // player; the rivals always drive themselves. Returns nothing; read the
+  // race object for state.
+  race.update = function (input, dt) {
+    if (race.state === 'countdown') {
+      race.countdownT += dt;
+      var lit = Math.min(3, Math.floor(race.countdownT / cfg.countdownStep) + 1);
+      if (lit > race.lights) race.lights = lit;
+      if (race.countdownT >= cfg.countdownStep * 3) race.beginRace();
+      return;
     }
-  }
-  return events;
-}
+    if (race.state !== 'racing') return;
+    race.raceTime += dt;
 
-/** Push two overlapping cars apart so they cannot drive through each other.
- * Only the faster car approaching from behind loses speed; the car ahead is
- * barely touched. Averaging both cars' speeds here would pin a whole pile-up
- * at a crawl, since every pair is re-averaged every step. */
-function collideCars(a, b) {
-  const dx = b.x - a.x;
-  const dy = b.y - a.y;
-  const d = Math.hypot(dx, dy);
-  const min = 44;
-  if (d >= min || d === 0) return;
-  const push = (min - d) / 2;
-  const ux = dx / d;
-  const uy = dy / d;
-  a.x -= ux * push;
-  a.y -= uy * push;
-  b.x += ux * push;
-  b.y += uy * push;
-  // Is b ahead of a (along a's heading)? Then a is the one rear-ending.
-  const bAheadOfA = dx * Math.cos(a.angle) + dy * Math.sin(a.angle) > 0;
-  if (bAheadOfA) {
-    if (a.speed > b.speed) a.speed = b.speed * 0.94;
-  } else if (b.speed > a.speed) {
-    b.speed = a.speed * 0.94;
-  }
-}
-
-/** Current race position of `car` (1 = first), by total progress. */
-export function racePosition(world, car) {
-  let pos = 1;
-  for (const other of world.cars) {
-    if (other === car) continue;
-    if (other.finished && car.finished) {
-      if (other.finishTime < car.finishTime) pos += 1;
-    } else if (other.finished && !car.finished) pos += 1;
-    else if (!other.finished && !car.finished && other.totalProgress > car.totalProgress) pos += 1;
-  }
-  return pos;
-}
-
-/**
- * Advance the race one fixed step. `drive` is the player's { throttle,
- * steer }. Returns event flags (lap, finish, scrape) for the player.
- */
-export function stepWorld(world, drive, dt = STEP) {
-  world.time += dt;
-  let events = 0;
-  const player = world.player;
-  for (const car of world.cars) {
-    if (car.finished) continue;
-    const throttle = car.isPlayer ? drive.throttle : aiDrive(world, car, dt);
-    const steer = car.isPlayer ? drive.steer : car.steer;
-    const ev = stepCar(world, car, throttle, steer, dt);
-    if (car.isPlayer) events |= ev;
-  }
-  for (let i = 0; i < world.cars.length; i += 1) {
-    for (let j = i + 1; j < world.cars.length; j += 1) {
-      collideCars(world.cars[i], world.cars[j]);
+    // Player.
+    var p = cars[7];
+    var steer = (input.left ? -1 : 0) + (input.right ? 1 : 0);
+    var throttle = input.up ? 1 : 0;
+    var brake = input.down ? 1 : 0;
+    if (input.mouse && input.mouse.active) {
+      var dx = input.mouse.x - p.x, dy = input.mouse.y - p.y;
+      var want = Math.atan2(dy, dx);
+      var diff = angleDiff(p.angle, want);
+      steer = Math.max(-1, Math.min(1, diff * 1.8));
+      throttle = Math.abs(diff) < 1.2 ? 1 : 0.35;
+      if (Math.hypot(dx, dy) < 26) throttle = 0;
     }
-  }
-  if ((events & EVENT_FINISH) !== 0 && !world.raceOver) {
-    world.raceOver = true;
-    world.winner = player;
-  }
-  // The race also ends when every rival has finished ahead of the player.
-  if (!world.raceOver && world.cars.every((c) => c.finished)) {
-    world.raceOver = true;
-  }
-  return events;
-}
+    p.throttle = throttle; p.brake = brake;
+    drive(p, throttle, brake, steer, dt);
 
-/** Final standings, best first: finishers by time, then by progress. */
-export function standings(world) {
-  return [...world.cars].sort((a, b) => {
-    if (a.finished && b.finished) return a.finishTime - b.finishTime;
-    if (a.finished) return -1;
-    if (b.finished) return 1;
-    return b.totalProgress - a.totalProgress;
-  });
-}
+    // Rivals.
+    for (var i = 0; i < 7; i++) driveAI(cars[i], dt);
+
+    collideCars();
+    for (var j = 0; j < cars.length; j++) {
+      contact(cars[j], dt);
+      lapLogic(cars[j], dt);
+    }
+
+    // Sparks age out.
+    for (var s = race.sparks.length - 1; s >= 0; s--) {
+      var sp = race.sparks[s];
+      sp.life -= dt;
+      sp.x += sp.vx * dt; sp.y += sp.vy * dt;
+      sp.vx *= 0.92; sp.vy *= 0.92;
+      if (sp.life <= 0) race.sparks.splice(s, 1);
+    }
+
+    race.allFinished = race.finishOrder.length === cars.length;
+    if (race.playerFinished && race.allFinished) race.state = 'finished';
+  };
+
+  return race;
+};
